@@ -38,7 +38,8 @@ log_interval = 1
 eval_iters = 200
 eval_only = False # if True, script exits right after the first eval
 always_save_checkpoint = True # if True, always save a checkpoint after each eval
-init_from = 'scratch' # 'scratch' or 'resume' or 'gpt2*'
+init_from = 'scratch' # 'scratch' or 'resume' or 'gpt2*' or 'finetune'
+finetune_from = '' # with init_from='finetune': out_dir of the pretrained checkpoint (weights only, fresh optimizer/iter)
 # wandb logging
 wandb_log = False # disabled by default
 wandb_project = 'owt'
@@ -123,6 +124,13 @@ def get_batch(split):
     ix = torch.randint(len(data) - block_size, (batch_size,))
     x = torch.stack([torch.from_numpy((data[i:i+block_size]).astype(np.int64)) for i in ix])
     y = torch.stack([torch.from_numpy((data[i+1:i+1+block_size]).astype(np.int64)) for i in ix])
+    # optional loss mask (e.g. chat fine-tuning): targets where mask == 0 are set to -1,
+    # which model.py ignores in the cross-entropy (ignore_index=-1)
+    mask_path = os.path.join(data_dir, f'{split}_mask.bin')
+    if os.path.exists(mask_path):
+        mask = np.memmap(mask_path, dtype=np.uint8, mode='r')
+        m = torch.stack([torch.from_numpy((mask[i+1:i+1+block_size]).astype(np.bool_)) for i in ix])
+        y[~m] = -1
     if device_type == 'cuda':
         # pin arrays x,y, which allows us to move them to GPU asynchronously (non_blocking=True)
         x, y = x.pin_memory().to(device, non_blocking=True), y.pin_memory().to(device, non_blocking=True)
@@ -155,10 +163,15 @@ if init_from == 'scratch':
     model_args['vocab_size'] = meta_vocab_size if meta_vocab_size is not None else 50304
     gptconf = GPTConfig(**model_args)
     model = GPT(gptconf)
-elif init_from == 'resume':
-    print(f"Resuming training from {out_dir}")
-    # resume training from a checkpoint.
-    ckpt_path = os.path.join(out_dir, 'ckpt.pt')
+elif init_from in ('resume', 'finetune'):
+    # resume: continue the same run (weights + optimizer + iter_num) from out_dir
+    # finetune: load only the weights from finetune_from, start a fresh run in out_dir
+    src_dir = out_dir if init_from == 'resume' else finetune_from
+    if init_from == 'finetune':
+        assert finetune_from and os.path.abspath(finetune_from) != os.path.abspath(out_dir), \
+            "finetune: set finetune_from to the pretrained out_dir, different from out_dir (to not overwrite it)"
+    print(f"{'Resuming training' if init_from == 'resume' else 'Fine-tuning from weights'} from {src_dir}")
+    ckpt_path = os.path.join(src_dir, 'ckpt.pt')
     checkpoint = torch.load(ckpt_path, map_location=device)
     checkpoint_model_args = checkpoint['model_args']
     # force these config attributes to be equal otherwise we can't even resume training
@@ -176,8 +189,9 @@ elif init_from == 'resume':
         if k.startswith(unwanted_prefix):
             state_dict[k[len(unwanted_prefix):]] = state_dict.pop(k)
     model.load_state_dict(state_dict)
-    iter_num = checkpoint['iter_num']
-    best_val_loss = checkpoint['best_val_loss']
+    if init_from == 'resume':
+        iter_num = checkpoint['iter_num']
+        best_val_loss = checkpoint['best_val_loss']
 elif init_from.startswith('gpt2'):
     print(f"Initializing from OpenAI GPT-2 weights: {init_from}")
     # initialize from OpenAI GPT-2 weights
